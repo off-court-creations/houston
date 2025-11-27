@@ -25,6 +25,10 @@ npm run dev -- check --format table
 
 Tip: Once built (`npm run build`), you can run the compiled binary with `node dist/index.js <cmd>` or symlink with `npm link` to invoke `houston` directly.
 
+## Interactive UI (gum)
+
+Houston renders every guided flow with [gum](https://github.com/charmbracelet/gum). Install `gum` and keep it on your `PATH` before running `--interactive` commands; there is no fallback UI. (Examples: `brew install gum`, `sudo apt install gum`, or download a release from the GitHub project.)
+
 ## Shell Completions
 
 Houston ships a small helper (`houston-complete`) and shell wrappers. Install them once for rich tab‑completion:

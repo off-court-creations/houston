@@ -189,7 +189,7 @@ async function handleRepoAdd(opts: Record<string, unknown>): Promise<void> {
 
 async function promptRepoDetails(config: ReturnType<typeof loadConfig>, initial: RepoConfig): Promise<RepoConfig> {
   // Entry method
-  const method = await promptSelect(
+  let method = await promptSelect(
     'How would you like to add this repository?',
     [
       { label: 'Detect from local path (git repo directory)', value: 'path' },
@@ -200,45 +200,12 @@ async function promptRepoDetails(config: ReturnType<typeof loadConfig>, initial:
 
   let detected: Partial<RepoConfig> = {};
   if (method === 'path') {
-    const input = await promptText('Local repository path (absolute or relative)', { required: true });
-    const repoPath = path.resolve(process.cwd(), input);
-    if (!fs.existsSync(repoPath) || !fs.lstatSync(repoPath).isDirectory()) {
-      throw new Error(`Path not found or not a directory: ${repoPath}`);
-    }
-    const isGit = fs.existsSync(path.join(repoPath, '.git')) || run('git', ['-C', repoPath, 'rev-parse', '--is-inside-work-tree']).ok;
-    if (!isGit) {
-      throw new Error('The provided path is not a git repository');
-    }
-    // Try to detect remote
-    const remotes = run('git', ['-C', repoPath, 'remote', '-v']).stdout;
-    let remoteUrl: string | undefined;
-    const lines = remotes.split(/\r?\n/).filter(Boolean);
-    const origin = lines.find((l) => l.startsWith('origin\t')) || lines[0];
-    if (origin) {
-      const m = origin.match(/\t([^\s]+)\s+\((fetch|push)\)/);
-      if (m) remoteUrl = m[1];
-    }
-    let provider: RepoConfig['provider'] | string = initial.provider || 'github';
-    if (remoteUrl) {
-      const parsed = parseRemote(remoteUrl);
-      if (parsed && parsed.host.includes('github')) provider = 'github';
-      // else leave as initial or ask later
-      detected.remote = remoteUrl;
+    const result = await detectRepoFromPath(initial);
+    if (result) {
+      detected = result;
     } else {
-      provider = 'local';
+      method = 'manual';
     }
-    detected.id = suggestRepoIdFromPath(repoPath);
-    // Default branch detection (best-effort)
-    let defaultBranch: string | undefined;
-    const headRef = run('git', ['-C', repoPath, 'symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']).stdout.trim();
-    if (headRef && headRef.includes('/')) {
-      defaultBranch = headRef.split('/').pop();
-    } else {
-      const current = run('git', ['-C', repoPath, 'rev-parse', '--abbrev-ref', 'HEAD']).stdout.trim();
-      if (current && current !== 'HEAD') defaultBranch = current;
-    }
-    detected.provider = provider as RepoConfig['provider'];
-    if (defaultBranch) detected.default_branch = defaultBranch;
   }
 
   // ID
@@ -381,6 +348,57 @@ function splitCsv(value?: string): string[] {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+async function detectRepoFromPath(initial: RepoConfig): Promise<Partial<RepoConfig> | null> {
+  while (true) {
+    const input = await promptText('Local repository path (absolute or relative)', { required: true });
+    const repoPath = path.resolve(process.cwd(), input);
+    if (!fs.existsSync(repoPath) || !fs.lstatSync(repoPath).isDirectory()) {
+      console.log(c.warn(`Path not found or not a directory: ${repoPath}`));
+      const retry = await yesNo('Try another path?', true);
+      if (!retry) return null;
+      continue;
+    }
+    const isGit = fs.existsSync(path.join(repoPath, '.git')) || run('git', ['-C', repoPath, 'rev-parse', '--is-inside-work-tree']).ok;
+    if (!isGit) {
+      console.log(c.warn('The provided path is not a git repository.'));
+      const retry = await yesNo('Try a different path instead?', true);
+      if (!retry) return null;
+      continue;
+    }
+    const remotes = run('git', ['-C', repoPath, 'remote', '-v']).stdout;
+    let remoteUrl: string | undefined;
+    const lines = remotes.split(/\r?\n/).filter(Boolean);
+    const origin = lines.find((l) => l.startsWith('origin\t')) || lines[0];
+    if (origin) {
+      const m = origin.match(/\t([^\s]+)\s+\((fetch|push)\)/);
+      if (m) remoteUrl = m[1];
+    }
+    let provider: RepoConfig['provider'] | string = initial.provider || 'github';
+    if (remoteUrl) {
+      const parsed = parseRemote(remoteUrl);
+      if (parsed && parsed.host.includes('github')) provider = 'github';
+    } else {
+      provider = 'local';
+    }
+    const detected: Partial<RepoConfig> = {
+      id: suggestRepoIdFromPath(repoPath),
+      provider: provider as RepoConfig['provider'],
+    };
+    if (remoteUrl) detected.remote = remoteUrl;
+    // Default branch detection (best-effort)
+    const headRef = run('git', ['-C', repoPath, 'symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']).stdout.trim();
+    let defaultBranch: string | undefined;
+    if (headRef && headRef.includes('/')) {
+      defaultBranch = headRef.split('/').pop();
+    } else {
+      const current = run('git', ['-C', repoPath, 'rev-parse', '--abbrev-ref', 'HEAD']).stdout.trim();
+      if (current && current !== 'HEAD') defaultBranch = current;
+    }
+    if (defaultBranch) detected.default_branch = defaultBranch;
+    return detected;
+  }
 }
 
 async function yesNo(question: string, defaultValue = false): Promise<boolean> {

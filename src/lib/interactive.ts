@@ -1,5 +1,5 @@
+import { spawn, spawnSync } from 'node:child_process';
 import process from 'node:process';
-import { promptInput as rlInput, promptMultiSelect as rlMulti, promptSelect as rlSelect } from './prompter.js';
 import { setEnabled as setColorEnabled } from './colors.js';
 
 type TextOptions = {
@@ -9,8 +9,6 @@ type TextOptions = {
   placeholder?: string;
   validate?: (value: string) => string | null;
 };
-
-// ConfirmOptions type removed (unused)
 
 type Choice = { label: string; value: string };
 
@@ -26,152 +24,402 @@ type MultiSelectOptions = {
   allowEmpty?: boolean;
 };
 
-// Routing thresholds
+type SpinnerHandle = {
+  start(text: string): Promise<void>;
+  stop(text?: string): void;
+  stopWithError(text?: string): void;
+};
+
+export type PromptDriver = {
+  text: (question: string, opts: TextOptions) => Promise<string>;
+  secret: (question: string, opts: { allowEmpty?: boolean }) => Promise<string>;
+  confirm: (question: string, defaultValue: boolean) => Promise<boolean>;
+  select: (question: string, choices: Choice[], opts: { defaultValue?: string; useFilter?: boolean }) => Promise<string | undefined>;
+  multiSelect: (
+    question: string,
+    choices: Choice[],
+    opts: { defaultValues?: string[]; useFilter?: boolean },
+  ) => Promise<string[]>;
+  intro?: (message: string) => Promise<void>;
+  outro?: (message: string) => Promise<void>;
+  spinner: () => SpinnerHandle;
+};
+
 const SELECT_THRESHOLD = 40;
 const MULTI_THRESHOLD = 30;
+
+const palette = {
+  accent: '#0ea5e9',
+  success: '#22c55e',
+  danger: '#ef4444',
+  muted: '#94a3b8',
+  text: '#e5e7eb',
+};
+
+const gumUiEnv: Record<string, string> = {
+  GUM_CHOOSE_SHOW_HELP: '0',
+  GUM_FILTER_SHOW_HELP: '0',
+  GUM_INPUT_SHOW_HELP: '0',
+  GUM_CONFIRM_SHOW_HELP: '0',
+  GUM_CHOOSE_CURSOR_FOREGROUND: palette.accent,
+  GUM_CHOOSE_SELECTED_FOREGROUND: palette.accent,
+  GUM_CHOOSE_HEADER_FOREGROUND: palette.muted,
+  GUM_FILTER_INDICATOR_FOREGROUND: palette.accent,
+  GUM_FILTER_SELECTED_PREFIX_FOREGROUND: palette.accent,
+  GUM_FILTER_HEADER_FOREGROUND: palette.muted,
+  GUM_INPUT_PROMPT_FOREGROUND: palette.accent,
+  GUM_INPUT_CURSOR_FOREGROUND: palette.accent,
+  GUM_INPUT_PLACEHOLDER_FOREGROUND: palette.muted,
+  GUM_CONFIRM_PROMPT_FOREGROUND: palette.accent,
+  GUM_CONFIRM_SELECTED_BACKGROUND: palette.accent,
+  GUM_CONFIRM_SELECTED_FOREGROUND: '#0b1221',
+};
+
+let gumChecked: boolean | null = null;
+
+type GumResult = { code: number; stdout: string; signal: NodeJS.Signals | null };
+
+function ensureGum(): void {
+  if (gumChecked) return;
+  const res = spawnSync('gum', ['--version'], { stdio: 'ignore' });
+  if (res.status !== 0) {
+    gumChecked = false;
+    throw new Error('Houston now requires the `gum` CLI for interactive prompts. Install it from https://github.com/charmbracelet/gum.');
+  }
+  gumChecked = true;
+}
+
+async function runGum(args: string[], env: Record<string, string> = {}): Promise<GumResult> {
+  ensureGum();
+  return await new Promise((resolve, reject) => {
+    const child = spawn('gum', args, {
+      stdio: ['inherit', 'pipe', 'inherit'],
+      env: { ...process.env, ...gumUiEnv, ...env },
+    });
+    let stdout = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString();
+    });
+    child.on('error', reject);
+    child.on('close', (code, signal) => {
+      resolve({ code: code ?? 0, stdout, signal });
+    });
+  });
+}
+
+function exitIfAborted(result: GumResult): void {
+  if (result.signal === 'SIGINT' || result.code === 130) {
+    process.exit(130);
+  }
+}
 
 export function canPrompt(): boolean {
   return (
     process.env.HOUSTON_NO_INTERACTIVE !== '1' &&
-    ((((process.stdin as any).isTTY && (process.stdout as any).isTTY) ||
-      process.env.HOUSTON_FORCE_INTERACTIVE === '1'))
+    (((process.stdin as any).isTTY && (process.stdout as any).isTTY) || process.env.HOUSTON_FORCE_INTERACTIVE === '1')
   );
 }
 
-async function getClack(): Promise<any | null> {
-  try {
-    const stdinTty = (process.stdin as any).isTTY;
-    const stdoutTty = (process.stdout as any).isTTY;
-    if (!stdinTty || !stdoutTty) {
-      // Only use clack when attached to a real TTY to avoid uv_tty_init errors in tests/CI.
-      return null;
+function buildChoiceDisplays(choices: Choice[]): { displays: string[]; map: Map<string, string> } {
+  const displays: string[] = [];
+  const map = new Map<string, string>();
+  const seen = new Set<string>();
+  choices.forEach((choice, idx) => {
+    let display = choice.label;
+    if (seen.has(display)) {
+      display = `${choice.label} — ${choice.value}`;
     }
-    const mod = await import('@clack/prompts');
-    return mod;
-  } catch {
-    return null;
-  }
+    if (seen.has(display)) {
+      display = `${choice.label} [${idx + 1}]`;
+    }
+    seen.add(display);
+    displays.push(display);
+    map.set(display, choice.value);
+  });
+  return { displays, map };
 }
 
-async function getEnquirer(): Promise<{
-  AutoComplete?: any;
-  MultiSelect?: any;
-} | null> {
-  try {
-    const mod: any = await import('enquirer');
-    return mod;
-  } catch {
-    return null;
-  }
-}
-
-export async function intro(message: string): Promise<void> {
-  const p = await getClack();
-  if (p) {
-    p.intro(message);
-  } else {
+async function renderPanel(message: string, tone: 'accent' | 'success' | 'danger' | 'muted' = 'accent'): Promise<void> {
+  if (!message) return;
+  if (!canPrompt()) {
     console.log(message);
+    return;
   }
+  const border = tone === 'success' ? palette.success : tone === 'danger' ? palette.danger : tone === 'muted' ? palette.muted : palette.accent;
+  await runGum(
+    [
+      'style',
+      '--border',
+      'rounded',
+      '--border-foreground',
+      border,
+      '--padding',
+      '1 2',
+      '--margin',
+      '0 0',
+      '--align',
+      'left',
+      '--foreground',
+      palette.text,
+      '--bold',
+      message,
+    ],
+    { GUM_STYLE_BORDER_FOREGROUND: border },
+  );
 }
 
-export async function outro(message: string): Promise<void> {
-  const p = await getClack();
-  if (p) {
-    p.outro(message);
-  } else {
-    console.log(message);
-  }
+async function renderValidation(message: string): Promise<void> {
+  await renderPanel(`✖ ${message}`, 'danger');
 }
 
-export function spinner() {
-  let sp: any | null = null;
+async function renderStatus(message: string, tone: 'accent' | 'success' | 'danger' = 'accent'): Promise<void> {
+  await runGum(
+    [
+      'style',
+      '--border',
+      'rounded',
+      '--border-foreground',
+      tone === 'success' ? palette.success : tone === 'danger' ? palette.danger : palette.accent,
+      '--padding',
+      '0 1',
+      '--foreground',
+      palette.text,
+      message,
+    ],
+  );
+}
+
+function createStatusSpinner(): SpinnerHandle {
+  let current: string | null = null;
   return {
     async start(text: string) {
-      const p = await getClack();
-      if (p) {
-        sp = p.spinner();
-        sp.start(text);
+      current = text;
+      if (canPrompt()) {
+        await renderStatus(`… ${text}`, 'accent');
       } else {
         console.log(text);
       }
     },
     stop(text?: string) {
-      if (sp) {
-        sp.stop(text);
-      } else if (text) {
-        console.log(text);
+      const msg = text ?? current;
+      if (!msg) return;
+      if (canPrompt()) {
+        void renderStatus(`✔ ${msg}`, 'success');
+      } else {
+        console.log(msg);
       }
+      current = null;
     },
     stopWithError(text?: string) {
-      if (sp) {
-        try {
-          sp.stop(text ?? 'Failed');
-        } catch {
-          // ignore
-        }
-      } else if (text) {
-        console.log(text);
+      const msg = text ?? current ?? 'Failed';
+      if (canPrompt()) {
+        void renderStatus(`✖ ${msg}`, 'danger');
+      } else {
+        console.log(msg);
       }
+      current = null;
     },
   };
 }
 
-export async function promptText(question: string, opts: TextOptions = {}): Promise<string> {
-  const p = await getClack();
-  if (!p || !canPrompt()) {
-    return rlInput(question, {
-      defaultValue: opts.defaultValue,
-      required: opts.required,
-      allowEmpty: !opts.required,
-      validate: opts.validate,
-    });
-  }
-  const res = await p.text({
-    message: question,
-    initialValue: opts.defaultValue,
-    placeholder: opts.placeholder,
-    validate: (value: string) => {
-      if (opts.required && !opts.allowEmpty && value.trim() === '') return 'A value is required.';
-      const msg = opts.validate?.(value);
-      return msg ?? undefined;
+function createGumDriver(): PromptDriver {
+  return {
+    async text(question, opts) {
+      const args = ['input', '--prompt', '› ', '--header', question];
+      if (opts.placeholder) args.push('--placeholder', opts.placeholder);
+      if (opts.defaultValue) args.push('--value', opts.defaultValue);
+      const res = await runGum(args);
+      exitIfAborted(res);
+      return res.stdout.trimEnd();
     },
-  });
-  if (p.isCancel?.(res)) {
-    p.cancel?.('Aborted');
-    process.exit(130);
+    async secret(question, opts) {
+      const args = ['input', '--prompt', '● ', '--password', '--header', question];
+      if (opts.allowEmpty) args.push('--width', '0');
+      const res = await runGum(args);
+      exitIfAborted(res);
+      return res.stdout.trimEnd();
+    },
+    async confirm(question, defaultValue) {
+      const args = ['confirm', question];
+      if (defaultValue) args.push('--default');
+      const res = await runGum(args);
+      exitIfAborted(res);
+      return res.code === 0;
+    },
+    async select(question, choices, opts) {
+      if (choices.length === 0) return undefined;
+      const { displays, map } = buildChoiceDisplays(choices);
+      const defaultIndex = opts.defaultValue ? choices.findIndex((c) => c.value === opts.defaultValue) : -1;
+      const selectedDisplay = defaultIndex >= 0 ? displays[defaultIndex] : undefined;
+      const useFilter = opts.useFilter ?? choices.length > SELECT_THRESHOLD;
+      const base = useFilter
+        ? ['filter', '--limit', '1', '--header', question, '--prompt', '› ', '--placeholder', 'Type to filter']
+        : [
+            'choose',
+            '--cursor',
+            '› ',
+            '--cursor-prefix',
+            '› ',
+            '--selected-prefix',
+            '◆ ',
+            '--unselected-prefix',
+            '  ',
+            '--height',
+            Math.min(12, choices.length + 2).toString(),
+            '--header',
+            question,
+            '--select-if-one',
+          ];
+      if (selectedDisplay) {
+        base.push('--selected', selectedDisplay);
+      }
+      const res = await runGum([...base, '--', ...displays]);
+      exitIfAborted(res);
+      const selection = res.stdout.trim().split('\n').find(Boolean);
+      if (!selection) return opts.defaultValue;
+      return map.get(selection) ?? selection;
+    },
+    async multiSelect(question, choices, opts) {
+      if (choices.length === 0) return [];
+      const { displays, map } = buildChoiceDisplays(choices);
+      const selected = (opts.defaultValues ?? [])
+        .map((val) => {
+          const idx = choices.findIndex((c) => c.value === val);
+          return idx >= 0 ? displays[idx] : undefined;
+        })
+        .filter(Boolean) as string[];
+      const useFilter = opts.useFilter ?? choices.length > MULTI_THRESHOLD;
+      const base = useFilter
+        ? ['filter', '--no-limit', '--header', question, '--prompt', '› ', '--placeholder', 'Filter options']
+        : [
+            'choose',
+            '--no-limit',
+            '--cursor',
+            '› ',
+            '--cursor-prefix',
+            '› ',
+            '--selected-prefix',
+            '◆ ',
+            '--unselected-prefix',
+            '  ',
+            '--height',
+            Math.min(14, choices.length + 3).toString(),
+            '--header',
+            question,
+          ];
+      if (selected.length) {
+        base.push('--selected', selected.join(','));
+      }
+      const res = await runGum([...base, '--', ...displays]);
+      exitIfAborted(res);
+      const selectedLines = res.stdout
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean);
+      return selectedLines.map((line) => map.get(line) ?? line);
+    },
+    async intro(message: string) {
+      await renderPanel(`✦ ${message}`, 'accent');
+    },
+    async outro(message: string) {
+      if (!message) return;
+      await renderPanel(message, 'muted');
+    },
+    spinner: createStatusSpinner,
+  };
+}
+
+let activeDriver: PromptDriver = createGumDriver();
+
+export function setPromptDriver(driver: PromptDriver): void {
+  activeDriver = driver;
+}
+
+export function resetPromptDriver(): void {
+  activeDriver = createGumDriver();
+}
+
+function driver(): PromptDriver {
+  return activeDriver;
+}
+
+export async function intro(message: string): Promise<void> {
+  if (!message) return;
+  if (!canPrompt()) {
+    console.log(message);
+    return;
   }
-  return String(res ?? '');
+  if (driver().intro) {
+    await driver().intro!(message);
+  } else {
+    await renderPanel(message, 'accent');
+  }
+}
+
+export async function outro(message: string): Promise<void> {
+  if (!message) return;
+  if (!canPrompt()) {
+    console.log(message);
+    return;
+  }
+  if (driver().outro) {
+    await driver().outro!(message);
+  } else {
+    await renderPanel(message, 'muted');
+  }
+}
+
+export function spinner(): SpinnerHandle {
+  return driver().spinner();
+}
+
+export async function promptText(question: string, opts: TextOptions = {}): Promise<string> {
+  if (!canPrompt()) {
+    const fallback = opts.defaultValue ?? '';
+    if (opts.required && !opts.allowEmpty && fallback.trim() === '') {
+      throw new Error(`Interactive prompting is disabled for "${question}". Provide a value via flags or enable --interactive.`);
+    }
+    const validation = opts.validate?.(fallback);
+    if (validation) throw new Error(validation);
+    return fallback;
+  }
+  while (true) {
+    const raw = await driver().text(question, opts);
+    const value = raw.trim() === '' && opts.defaultValue !== undefined ? opts.defaultValue : raw;
+    if (opts.required && !opts.allowEmpty && value.trim() === '') {
+      await renderValidation('A value is required.');
+      continue;
+    }
+    const validation = opts.validate?.(value);
+    if (validation) {
+      await renderValidation(validation);
+      continue;
+    }
+    return value;
+  }
 }
 
 export async function promptSecret(question: string, opts: { required?: boolean } = {}): Promise<string> {
-  const p = await getClack();
-  if (!p || !canPrompt()) {
-    // fallback to normal input without echo suppression
-    return rlInput(question, { required: opts.required, allowEmpty: !opts.required });
+  if (!canPrompt()) {
+    if (opts.required) {
+      throw new Error(`Interactive prompting is disabled for "${question}". Provide a value via flags or enable --interactive.`);
+    }
+    return '';
   }
-  const res = await (p as any).password?.({ message: question }) ?? await p.text({ message: question });
-  if ((p as any).isCancel?.(res)) {
-    (p as any).cancel?.('Aborted');
-    process.exit(130);
+  while (true) {
+    const raw = await driver().secret(question, { allowEmpty: !opts.required });
+    const value = raw.trim();
+    if (opts.required && value === '') {
+      await renderValidation('A value is required.');
+      continue;
+    }
+    return value;
   }
-  return String(res ?? '');
 }
 
 export async function promptConfirm(question: string, defaultValue = false): Promise<boolean> {
-  const p = await getClack();
-  // When not attached to a real TTY, avoid interactive confirm and honor default.
-  const stdinTty = (process.stdin as any).isTTY;
-  const stdoutTty = (process.stdout as any).isTTY;
-  if (!stdinTty || !stdoutTty || !p || !canPrompt()) {
-    // Default to the provided value without prompting (prevents hanging in tests/CI).
-    return Boolean(defaultValue);
-  }
-  const res = await p.confirm({ message: question, initialValue: defaultValue });
-  if (p.isCancel?.(res)) {
-    p.cancel?.('Aborted');
-    process.exit(130);
-  }
-  return Boolean(res);
+  if (!canPrompt()) return Boolean(defaultValue);
+  return driver().confirm(question, defaultValue);
 }
 
 export async function promptSelect(
@@ -179,58 +427,28 @@ export async function promptSelect(
   choices: Choice[],
   opts: SelectOptions = {},
 ): Promise<string | undefined> {
-  const many = choices.length > SELECT_THRESHOLD;
   if (!canPrompt()) {
-    return rlSelect(question, choices, opts);
+    if (opts.defaultValue !== undefined) return opts.defaultValue;
+    if (opts.allowNone) return undefined;
+    throw new Error(`Interactive selection is disabled for "${question}". Provide a value via flags or enable --interactive.`);
   }
-  if (many) {
-    const enq = await getEnquirer();
-    if (enq?.AutoComplete) {
-      const { AutoComplete } = enq;
-      const list = [...choices];
-      if (opts.allowNone) list.unshift({ label: 'None', value: '__none__' });
-      if (opts.allowCustom) list.push({ label: 'Other…', value: '__custom__' });
-      const prompt = new AutoComplete({
-        name: 'value',
-        message: question,
-        limit: 10,
-        choices: list.map((c) => ({ name: c.label, value: c.value })),
-        result(value: string) {
-          // value from enquirer is the selected value directly when using choices with value
-          return value;
-        },
-      });
-      const result: string = await prompt.run();
-      if (result === '__none__') return undefined;
-      if (result === '__custom__') {
-        const custom = await promptText('Enter value', { required: true });
-        return custom.trim();
-      }
-      return result;
-    }
+  const list = [...choices];
+  if (opts.allowNone) list.unshift({ label: 'None', value: '__none__' });
+  if (opts.allowCustom) list.push({ label: 'Other…', value: '__custom__' });
+  const selection = await driver().select(question, list, { defaultValue: opts.defaultValue });
+  if (selection === '__none__') return undefined;
+  if (selection === '__custom__') {
+    const custom = await promptText('Enter value', { required: true });
+    return custom.trim();
   }
-  const p = await getClack();
-  if (p) {
-    const options = choices.map((c) => ({ label: c.label, value: c.value }));
-    if (opts.allowNone) options.unshift({ label: 'None', value: '__none__' });
-    if (opts.allowCustom) options.push({ label: 'Other…', value: '__custom__' });
-    const res = await p.select({
-      message: question,
-      options,
-      initialValue: opts.defaultValue,
-    });
-    if (p.isCancel?.(res)) {
-      p.cancel?.('Aborted');
-      process.exit(130);
-    }
-    if (res === '__none__') return undefined;
-    if (res === '__custom__') {
-      const custom = await promptText('Enter value', { required: true });
-      return custom.trim();
-    }
-    return (res as string | undefined) ?? opts.defaultValue;
-  }
-  return rlSelect(question, choices, opts);
+  return selection ?? opts.defaultValue;
+}
+
+function splitList(value: string): string[] {
+  return value
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
 }
 
 export async function promptMultiSelect(
@@ -238,50 +456,39 @@ export async function promptMultiSelect(
   choices: string[],
   opts: MultiSelectOptions = {},
 ): Promise<string[]> {
-  const many = choices.length > MULTI_THRESHOLD;
-  // Guard: clack multiselect cannot handle zero options; fall back to readline
-  if (choices.length === 0) {
-    return rlMulti(question, choices, { defaultValue: opts.defaultValue, required: opts.required, allowEmpty: opts.allowEmpty });
-  }
   if (!canPrompt()) {
-    return rlMulti(question, choices, { defaultValue: opts.defaultValue, required: opts.required, allowEmpty: opts.allowEmpty });
+    if (opts.required && !opts.allowEmpty && (!opts.defaultValue || opts.defaultValue.length === 0)) {
+      throw new Error(`Interactive selection is disabled for "${question}". Provide values via flags or enable --interactive.`);
+    }
+    return opts.defaultValue ?? [];
   }
-  if (many) {
-    const enq = await getEnquirer();
-    if (enq?.MultiSelect) {
-      const { MultiSelect } = enq;
-      const prompt = new MultiSelect({
-        name: 'values',
-        message: question,
-        choices: choices.map((c) => ({ name: c, value: c })),
-        initial: (opts.defaultValue ?? []).map((v) => choices.indexOf(v)).filter((i) => i >= 0),
-        result(names: string[]) {
-          return names; // values are already names we set to choice.value
-        },
+  if (choices.length === 0) {
+    while (true) {
+      const raw = await promptText(question, {
+        required: opts.required,
+        allowEmpty: opts.allowEmpty,
+        placeholder: 'Comma separated values',
       });
-      const result: string[] = await prompt.run();
-      if ((result?.length ?? 0) === 0 && opts.required && !opts.allowEmpty) {
-        // enforce selection by looping via fallback
-        return rlMulti(question, choices, { defaultValue: opts.defaultValue, required: opts.required, allowEmpty: opts.allowEmpty });
+      const values = splitList(raw);
+      if (values.length === 0 && opts.required && !opts.allowEmpty) {
+        await renderValidation('Please select at least one value.');
+        continue;
       }
-      return result;
+      return values;
     }
   }
-  const p = await getClack();
-  if (p) {
-    const res = await p.multiselect({
-      message: question,
-      options: choices.map((c) => ({ label: c, value: c })),
-      initialValues: opts.defaultValue,
-      required: opts.required,
-    });
-    if (p.isCancel?.(res)) {
-      p.cancel?.('Aborted');
-      process.exit(130);
+  while (true) {
+    const selection = await driver().multiSelect(
+      question,
+      choices.map((value) => ({ label: value, value })),
+      { defaultValues: opts.defaultValue },
+    );
+    if ((selection?.length ?? 0) === 0 && opts.required && !opts.allowEmpty) {
+      await renderValidation('Please select at least one value.');
+      continue;
     }
-    return (res as string[]) ?? [];
+    return selection ?? [];
   }
-  return rlMulti(question, choices, { defaultValue: opts.defaultValue, required: opts.required, allowEmpty: opts.allowEmpty });
 }
 
 // Expose color control passthrough (for testing/tweaks)

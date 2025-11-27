@@ -648,6 +648,7 @@ async function enrichTicketWithCodeLinks(
   const branchMap = mapByRepo(opts.branch ?? [], repoList, 'branch');
   const baseMap = mapByRepo(opts.base ?? [], repoList, 'base');
   const pathMap = mapByRepo(opts.path ?? [], repoList, 'path');
+  const explicitCreateFlag = opts.createBranch === true ? true : undefined;
 
   // Defaults
   const providerEnabled = opts.provider !== false; // default true unless --no-provider
@@ -658,7 +659,7 @@ async function enrichTicketWithCodeLinks(
     (opts.branch && opts.branch.length > 0) ||
     (opts.base && opts.base.length > 0) ||
     (opts.path && opts.path.length > 0) ||
-    typeof opts.createBranch !== 'undefined' ||
+    explicitCreateFlag !== undefined ||
     opts.provider === false ||
     opts.verifyExisting === false;
 
@@ -666,13 +667,14 @@ async function enrichTicketWithCodeLinks(
   const defaultBranchName = generateBranchName(ticket.id, (ticket as Record<string, unknown>).title as string | undefined, type);
 
   const suggestions = suggestReposFromComponents(config, ticket);
+  let anyCreated = false;
   for (const repoId of repoList) {
     const repoCfg = getRepo(config, repoId); // validates id
 
     // Decide whether to create a new branch or link an existing one
-    let create = Boolean(opts.createBranch);
+    let create = explicitCreateFlag ?? false;
     let existingBranch = branchMap[repoId];
-    if (!opts.createBranch) {
+    if (explicitCreateFlag === undefined) {
       // No explicit create flag: default to create for non-epics when branch unspecified
       create = type !== 'epic' && !existingBranch;
     }
@@ -682,27 +684,47 @@ async function enrichTicketWithCodeLinks(
       const defaultCreate = type !== 'epic';
       create = await promptConfirm(`[${repoId}] Create a new branch for this ticket?`, defaultCreate);
     }
+    if (create) anyCreated = true;
 
     // Resolve base branch (for creation flow)
-    const inheritedBase = await computeBaseBranch(config, repoId, type, parentId);
-    const baseOverride = baseMap[repoId];
-    let baseBranch = baseOverride ?? inheritedBase;
-    if (interactive && create && !usedNonInteractiveCodeFlags) {
-      const input = await promptText(`[${repoId}] Base branch`, {
-        defaultValue: baseBranch,
-        required: true,
-      });
-      baseBranch = input.trim();
+    let baseBranch: string | undefined;
+    if (create || baseMap[repoId]) {
+      const inheritedBase = await computeBaseBranch(config, repoId, type, parentId);
+      const baseOverride = baseMap[repoId];
+      baseBranch = baseOverride ?? inheritedBase;
+      if (interactive && create && !usedNonInteractiveCodeFlags) {
+        const input = await promptText(`[${repoId}] Base branch`, {
+          defaultValue: baseBranch,
+          required: true,
+        });
+        baseBranch = input.trim();
+      }
     }
 
     // Resolve branch name
-    let branchName = existingBranch ?? defaultBranchName;
-    if (interactive && (create || !existingBranch) && !usedNonInteractiveCodeFlags) {
-      const input = await promptText(`[${repoId}] Branch name`, {
-        defaultValue: branchName,
-        required: true,
-      });
-      branchName = input.trim();
+    let branchName = existingBranch;
+    if (create && !branchName) {
+      branchName = defaultBranchName;
+    }
+    if (interactive && !usedNonInteractiveCodeFlags) {
+      if (create) {
+        const input = await promptText(`[${repoId}] Branch name`, {
+          defaultValue: branchName,
+          required: true,
+        });
+        branchName = input.trim();
+      } else {
+        const input = await promptText(`[${repoId}] Existing branch name (optional)`, {
+          defaultValue: branchName,
+          allowEmpty: true,
+        });
+        branchName = input.trim() === '' ? undefined : input.trim();
+      }
+    }
+
+    if (!branchName) {
+      console.log(c.warn(`[${repoId}] No branch provided; skipping code link for this repo.`));
+      continue;
     }
 
     // Resolve optional path
@@ -718,11 +740,13 @@ async function enrichTicketWithCodeLinks(
     // Record link on ticket
     const linkEntry: Record<string, unknown> = {
       repo_id: repoId,
-      branch: branchName,
       created_by: actor,
       created_at: now,
       last_synced_at: now,
     };
+    if (branchName) {
+      linkEntry.branch = branchName;
+    }
     if (subPath) {
       const clean = normalizeRepoPath(subPath);
       if (!isValidRelativePath(clean)) {
@@ -737,11 +761,17 @@ async function enrichTicketWithCodeLinks(
     ];
 
     // History entry
-    historyOut.push({ op: create ? 'code.branch' : 'code.branch.link', repo_id: repoId, branch: branchName });
+    historyOut.push(
+      branchName
+        ? { op: create ? 'code.branch' : 'code.branch.link', repo_id: repoId, branch: branchName }
+        : { op: create ? 'code.branch' : 'code.branch.link', repo_id: repoId },
+    );
 
     // Remote actions
     const provider = providerEnabled ? createProvider(repoCfg) : null;
     if (create) {
+      if (!branchName) throw new Error('Branch name is required when creating a branch');
+      if (!baseBranch) throw new Error('Base branch is required when creating a branch');
       if (provider) {
         try {
           await provider.ensureBranch({ branch: branchName, base: baseBranch });
@@ -751,7 +781,7 @@ async function enrichTicketWithCodeLinks(
           );
         }
       }
-    } else if (verifyExisting && provider) {
+    } else if (verifyExisting && provider && branchName) {
       try {
         const exists = await provider.branchExists(branchName);
         if (!exists) {
@@ -764,6 +794,9 @@ async function enrichTicketWithCodeLinks(
       }
     }
   }
+
+  // Reflect final branch creation intent on ticket metadata
+  (ticket.code as Record<string, unknown>).auto_create_branch = anyCreated;
 }
 
 function parseKeyed(value: string): [string | null, string] {
